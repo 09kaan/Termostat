@@ -162,9 +162,9 @@ static bool heatingPollControl(){
 }
 
 static bool heatingApplySchedule(const String& given,float target){
- if(!heatingControlReady()||deviceMode=="manual"||!HeatingFeedbackLogic::validTarget(target))return false;
+ if(!HeatingFeedbackLogic::validTarget(target))return false;
  String mode=given;if(mode=="heating_on")mode="on";if(mode=="heating_off")mode="off";
- if(mode!="on"&&mode!="off")return false;
+ if(mode!="on"&&mode!="off"&&mode!="manual")return false;
  if(!heatingPollControl()||deviceMode=="manual"||!heatingETag.length())return false;
  JsonDocument next;
  next.set(heatingControl);

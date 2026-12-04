@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
+import '../providers/thermostat_provider.dart';
 import '../providers/weather_provider.dart';
 import '../models/schedule.dart';
 import 'package:table_calendar/table_calendar.dart';
@@ -19,11 +22,21 @@ class _ScheduleListScreenState extends State<ScheduleListScreen> {
   CalendarFormat _calendarFormat = CalendarFormat.month;
   DateTime _focusedDay = DateTime.now();
   DateTime? _selectedDay;
+  Timer? _clockTimer;
 
   @override
   void initState() {
     super.initState();
     _selectedDay = _focusedDay;
+    _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _clockTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _editScheduleEntry(
@@ -299,6 +312,7 @@ class _ScheduleListScreenState extends State<ScheduleListScreen> {
   Widget build(BuildContext context) {
     final outdoorTemp = context.watch<WeatherProvider>().outdoorCelsius;
     final globalOptimum = context.watch<SettingsProvider>().optimumStartEnabled;
+    final thermostatMode = context.watch<ThermostatProvider>().thermostat?.mode;
 
     final body = Consumer<ScheduleProvider>(
       builder: (context, scheduleProvider, _) {
@@ -409,16 +423,51 @@ class _ScheduleListScreenState extends State<ScheduleListScreen> {
                       itemCount: entriesForSelectedDay.length,
                       itemBuilder: (context, index) {
                         final entry = entriesForSelectedDay[index];
-                        final activeEntry =
-                            scheduleProvider.findActiveScheduleEntry(
-                          outdoorTempCelsius: outdoorTemp,
-                          globalOptimumStart: globalOptimum,
-                        );
-                        final isEntryActive =
-                            activeEntry != null && activeEntry.id == entry.id;
+                        final now = DateTime.now();
+                        final viewingToday =
+                            isSameDay(_selectedDay ?? now, now);
+                        final parentSchedule = scheduleProvider.schedules
+                            .where((s) => s.id == entry.scheduleId)
+                            .firstOrNull;
+                        final entryEnabled = entry.isEnabled &&
+                            (parentSchedule?.isEnabled ?? true);
+                        final activeEntry = viewingToday
+                            ? scheduleProvider.findActiveScheduleEntry(
+                                outdoorTempCelsius: outdoorTemp,
+                                globalOptimumStart: globalOptimum,
+                                now: now,
+                              )
+                            : null;
+                        final inActiveWindow = viewingToday &&
+                            entryEnabled &&
+                            activeEntry != null &&
+                            activeEntry.id == entry.id;
+                        final expectedMode = entry.mode == 'heating_on'
+                            ? 'on'
+                            : entry.mode == 'heating_off'
+                                ? 'off'
+                                : 'manual';
+                        final isPausedByManual =
+                            inActiveWindow && thermostatMode == 'manual';
+                        final isApplied = inActiveWindow &&
+                            thermostatMode == expectedMode;
+                        final dotColor = !entryEnabled
+                            ? Colors.grey.shade400
+                            : isApplied
+                                ? Colors.green
+                                : inActiveWindow
+                                    ? Colors.orange
+                                    : Colors.grey;
                         final hasOptimum =
                             (entry.optimumStart || globalOptimum) &&
                             entry.mode == 'heating_on';
+                        final statusNote = !entryEnabled
+                            ? '\nDevre dışı'
+                            : isPausedByManual
+                                ? '\n⏸ Manuel modda — zamanlama duraklatıldı'
+                                : (inActiveWindow && !isApplied && thermostatMode != null)
+                                    ? '\n⏳ Kombi modu şu an "${thermostatMode == 'on' ? 'Açık' : 'Kapalı'}" (bekleniyor)'
+                                    : '';
 
                         return Card(
                           margin: const EdgeInsets.only(bottom: 8.0),
@@ -431,9 +480,7 @@ class _ScheduleListScreenState extends State<ScheduleListScreen> {
                                   height: 10,
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
-                                    color: isEntryActive
-                                        ? Colors.green
-                                        : Colors.grey,
+                                    color: dotColor,
                                   ),
                                 ),
                                 const SizedBox(width: 8),
@@ -458,9 +505,10 @@ class _ScheduleListScreenState extends State<ScheduleListScreen> {
                                       : entry.repeat == 'daily'
                                           ? ' · Her Gün'
                                           : ' · Tek Seferlik') +
-                                  (hasOptimum ? '\n❄️ Soğuk Havada 25 dk Erken Başlatma' : ''),
+                                  (hasOptimum ? '\n❄️ Soğuk Havada 25 dk Erken Başlatma' : '') +
+                                  statusNote,
                             ),
-                            isThreeLine: hasOptimum,
+                            isThreeLine: hasOptimum || statusNote.isNotEmpty,
                             trailing: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [

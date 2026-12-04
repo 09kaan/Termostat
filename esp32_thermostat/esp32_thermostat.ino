@@ -24,6 +24,7 @@
 #include "NetworkRecoveryLogic.h"
 #include "LoopWatchdog.h"
 #include "ConnectivityRecovery.h"
+#include "ScheduleLogic.h"
 #include <esp_system.h>
 #include "WizBridge.h"
 
@@ -555,18 +556,27 @@ bool fetchOpenWeather(int &tempOut, enum Weather &wOut) {
   tempOut = t; wOut = wMap; return true;
 }
 
-const uint32_t SCHEDULE_POLL_MS = 60000;
+const uint32_t SCHEDULE_POLL_MS = 20000;
+const uint32_t SCHEDULE_RETRY_MS = 5000;
 uint32_t lastSchedulePoll = 0;
+bool schedulePollEverRan = false;
 
+static const int SCHEDULE_FIRED_BUF_SIZE = 24;
 struct FiredKey { String key; uint32_t ts; };
-FiredKey firedBuf[8];
+FiredKey firedBuf[SCHEDULE_FIRED_BUF_SIZE];
 bool wasRecentlyFired(const String& key, uint32_t now) {
-  for (int i=0;i<8;i++) if (firedBuf[i].key == key && (now - firedBuf[i].ts) < 90*1000UL) return true;
+  for (int i = 0; i < SCHEDULE_FIRED_BUF_SIZE; i++) {
+    if (firedBuf[i].key == key && (uint32_t)(now - firedBuf[i].ts) < 90000000UL) return true;
+  }
   return false;
 }
 void markFired(const String& key, uint32_t now) {
-  int idx=0; uint32_t oldest=0xFFFFFFFF;
-  for (int i=0;i<8;i++){ if (firedBuf[i].key.length()==0){ idx=i; break; } if (firedBuf[i].ts<oldest){ oldest=firedBuf[i].ts; idx=i; } }
+  int idx = 0; uint32_t oldestAge = 0;
+  for (int i = 0; i < SCHEDULE_FIRED_BUF_SIZE; i++) {
+    if (firedBuf[i].key.length() == 0 || firedBuf[i].key == key) { idx = i; break; }
+    uint32_t age = (uint32_t)(now - firedBuf[i].ts);
+    if (age >= oldestAge) { oldestAge = age; idx = i; }
+  }
   firedBuf[idx].key = key; firedBuf[idx].ts = now;
 }
 
@@ -589,96 +599,193 @@ int dowFromTm(int tm_wday) {
   return map[tm_wday % 7];
 }
 
+struct PendingScheduleAction {
+  bool has = false;
+  String mode;
+  float target = 21.0f;
+  String key;
+};
+
+static bool entryExcludedOnDate(JsonObject e, const char* dateStr) {
+  JsonVariant exVar = e["excludedDates"];
+  if (exVar.is<JsonArray>()) {
+    for (JsonVariant date : exVar.as<JsonArray>()) {
+      if (date.as<String>() == dateStr) return true;
+    }
+  } else if (exVar.is<JsonObject>()) {
+    for (JsonPair kv : exVar.as<JsonObject>()) {
+      if (kv.value().as<String>() == dateStr) return true;
+    }
+  }
+  return false;
+}
+
+static bool entryMatchesDay(const String& repeat, int eDOW, const String& specDate,
+                            int Y, int M, int D, int dow, const char* dateStr, JsonObject e) {
+  if (entryExcludedOnDate(e, dateStr)) return false;
+  if (repeat == "daily") return true;
+  if (repeat == "weekly") return dow == eDOW;
+  if (repeat == "once") return isToday(specDate, Y, M, D);
+  return false;
+}
+
 void pollSchedulesAndApply() {
   uint32_t nowMs = millis();
-  if (nowMs - lastSchedulePoll < SCHEDULE_POLL_MS) return;
-  lastSchedulePoll = nowMs;
+  if (schedulePollEverRan && (uint32_t)(nowMs - lastSchedulePoll) < SCHEDULE_POLL_MS) return;
 
   if (WiFi.status() != WL_CONNECTED || deviceMode == "manual") return;
-
   uint32_t epoch = timeClient.getEpochTime();
-  int Y,M,D,tmw; ymdFromEpoch(epoch, 0, Y,M,D,tmw);
+  if (epoch < 1704067200UL) return;
+  if (!firebaseEnsureAuth()) return;
+
+  schedulePollEverRan = true;
+  lastSchedulePoll = nowMs;
+
+  int Y, M, D, tmw;
+  ymdFromEpoch(epoch, 0, Y, M, D, tmw);
   int dow = dowFromTm(tmw);
+
+  int pY, pM, pD, pTmw;
+  ymdFromEpoch(epoch - 86400UL, 0, pY, pM, pD, pTmw);
+  int pDow = dowFromTm(pTmw);
+
+  int nY, nM, nD, nTmw;
+  ymdFromEpoch(epoch + 86400UL, 0, nY, nM, nD, nTmw);
+  int nDow = dowFromTm(nTmw);
+
+  char todayStr[11], prevStr[11], nextStr[11];
+  snprintf(todayStr, sizeof(todayStr), "%04d-%02d-%02d", Y, M, D);
+  snprintf(prevStr, sizeof(prevStr), "%04d-%02d-%02d", pY, pM, pD);
+  snprintf(nextStr, sizeof(nextStr), "%04d-%02d-%02d", nY, nM, nD);
+
   int hh = timeClient.getHours();
   int mm = timeClient.getMinutes();
+  int nowMin = hh * 60 + mm;
 
-  String url = "https://" + String(FIREBASE_HOST) + "/schedules.json?auth=" + firebaseIdToken;
-  String payload;
-  if (!httpsGET(url, payload)) return;
+  PendingScheduleAction pendingStart;
+  PendingScheduleAction pendingEnd;
+  bool anyActiveNow = false;
+  bool fetchOk = false;
 
-  JsonDocument doc;
-  if (deserializeJson(doc, payload) || !doc.is<JsonObject>()) return;
+  // Scope payload + JsonDocument so heap is freed BEFORE TLS PUT in fbApplySchedule()
+  {
+    String url = "https://" + String(FIREBASE_HOST) + "/schedules.json?auth=" + firebaseIdToken;
+    String payload;
+    if (!httpsGET(url, payload)) {
+      lastSchedulePoll = nowMs - SCHEDULE_POLL_MS + SCHEDULE_RETRY_MS;
+      return;
+    }
+    fetchOk = true;
 
-  for (JsonPair kv : doc.as<JsonObject>()) {
-    String schedId = kv.key().c_str();
-    JsonObject sched = kv.value().as<JsonObject>();
-    bool schedEnabled = sched["isEnabled"] | true;
-    if (!schedEnabled) continue;
+    if (payload.length() > 0 && payload != "null") {
+      JsonDocument doc;
+      if (!deserializeJson(doc, payload) && doc.is<JsonObject>()) {
+        auto processEntry = [&](const String& schedId, const String& fallbackIdx, JsonObject e) {
+          bool en = e["isEnabled"].isNull() ? true : e["isEnabled"].as<bool>();
+          if (!en) return;
 
-    JsonArray entries = sched["entries"].as<JsonArray>();
-    if (entries.isNull()) continue;
+          String mode = e["mode"] | "heating_on";
+          String repeat = e["repeat"] | "once";
+          float target = e["targetTemperature"].isNull() ? 21.0f : e["targetTemperature"].as<float>();
+          if (!HeatingFeedbackLogic::validTarget(target)) {
+            if (mode == "heating_on") return;
+            target = HeatingFeedbackLogic::validTarget(targetTemp) ? targetTemp : 21.0f;
+          }
 
-    for (uint16_t i=0; i<entries.size(); i++) {
-      JsonObject e = entries[i];
-      bool en = e["isEnabled"] | false; if (!en) continue;
+          int sH = e["startTimeHour"]   | 0;
+          int sM = e["startTimeMinute"] | 0;
+          int eH = e["endTimeHour"]     | -1;
+          int eM = e["endTimeMinute"]   | -1;
+          int eDOW = e["dayOfWeek"]     | 1;
+          String specDate = e["specificDate"] | "";
+          bool entryOptimum = e["optimumStart"] | false;
+          bool applyOptimum = (entryOptimum || optStartEnabled) && mode == "heating_on" && outTemp <= 5;
 
-      String mode = e["mode"] | "heating_on";
-      String repeat = e["repeat"] | "once";
-      float target = e["targetTemperature"].as<float>();
-      if (!HeatingFeedbackLogic::validTarget(target)) continue;
+          bool mToday = entryMatchesDay(repeat, eDOW, specDate, Y, M, D, dow, todayStr, e);
+          bool mPrev  = entryMatchesDay(repeat, eDOW, specDate, pY, pM, pD, pDow, prevStr, e);
+          bool mNext  = entryMatchesDay(repeat, eDOW, specDate, nY, nM, nD, nDow, nextStr, e);
 
-      int sH = e["startTimeHour"]   | 0;
-      int sM = e["startTimeMinute"] | 0;
-      int eH = e["endTimeHour"]     | -1;
-      int eM = e["endTimeMinute"]   | -1;
+          ScheduleLogic::Window w = ScheduleLogic::evaluateWindow(
+              nowMin, sH, sM, eH, eM, applyOptimum, mToday, mPrev, mNext);
 
-      int eDOW = e["dayOfWeek"] | 1;
-      String specDate = e["specificDate"] | "";
-      bool entryOptimum = e["optimumStart"] | false;
+          String entryId = e["id"] | "";
+          if (!entryId.length()) entryId = fallbackIdx;
+          const char* occDate = w.usesPrevOccurrence ? prevStr : todayStr;
 
-      if ((entryOptimum || optStartEnabled) && mode == "heating_on" && outTemp <= 5) {
-        int totalMin = sH * 60 + sM - 25;
-        if (totalMin < 0) totalMin += 1440;
-        sH = totalMin / 60;
-        sM = totalMin % 60;
-      }
+          if (w.activeNow) {
+            anyActiveNow = true;
+            String keyStart = String(occDate) + "/" + schedId + "/" + entryId + "/S/" +
+                              String(w.startMin) + "/" + String(w.endMin) + "/" +
+                              mode + "/" + String((int)roundf(target * 10.0f));
+            if (!wasRecentlyFired(keyStart, nowMs)) {
+              pendingStart.has = true;
+              pendingStart.mode = mode;
+              pendingStart.target = target;
+              pendingStart.key = keyStart;
+            }
+          } else if (w.inEndGrace && mode == "heating_on") {
+            String keyEnd = String(occDate) + "/" + schedId + "/" + entryId + "/E/" + String(w.endMin);
+            if (!wasRecentlyFired(keyEnd, nowMs)) {
+              pendingEnd.has = true;
+              pendingEnd.mode = "heating_off";
+              pendingEnd.target = target;
+              pendingEnd.key = keyEnd;
+            }
+          }
+        };
 
-      bool matchStart = false;
-      bool matchEnd   = false;
+        for (JsonPair kv : doc.as<JsonObject>()) {
+          String schedId = kv.key().c_str();
+          JsonObject sched = kv.value().as<JsonObject>();
+          bool schedEnabled = sched["isEnabled"].isNull() ? true : sched["isEnabled"].as<bool>();
+          if (!schedEnabled) continue;
 
-      if (repeat == "once") {
-        if (isToday(specDate, Y,M,D)) {
-          if (hh == sH && mm == sM) matchStart = true;
-          if (eH >= 0 && eM >= 0 && hh == eH && mm == eM) matchEnd = true;
+          JsonVariant entriesVar = sched["entries"];
+          if (entriesVar.is<JsonArray>()) {
+            JsonArray entries = entriesVar.as<JsonArray>();
+            for (uint16_t i = 0; i < entries.size(); i++) {
+              if (entries[i].is<JsonObject>()) {
+                processEntry(schedId, String(i), entries[i].as<JsonObject>());
+              }
+            }
+          } else if (entriesVar.is<JsonObject>()) {
+            for (JsonPair ekv : entriesVar.as<JsonObject>()) {
+              if (ekv.value().is<JsonObject>()) {
+                processEntry(schedId, String(ekv.key().c_str()), ekv.value().as<JsonObject>());
+              }
+            }
+          }
         }
-      } else {
-        if (repeat == "daily" || (repeat == "weekly" && dow == eDOW)) {
-          if (hh == sH && mm == sM) matchStart = true;
-          if (eH >= 0 && eM >= 0 && hh == eH && mm == eM) matchEnd = true;
-        }
-      }
-
-      char today[11]; snprintf(today,sizeof(today),"%04d-%02d-%02d",Y,M,D);
-      bool excluded=false;
-      for(JsonVariant date:e["excludedDates"].as<JsonArray>()) if(date.as<String>()==today)excluded=true;
-      if(excluded)continue;
-
-      String keyBase = schedId + "/" + String(i);
-      String keyStart = keyBase + "/start";
-      String keyEnd   = keyBase + "/end";
-
-      if (matchStart && !wasRecentlyFired(keyStart, nowMs)) {
-        bool ok = fbApplySchedule(mode, target, epoch);
-        if(ok) markFired(keyStart, nowMs);
-      }
-
-      if (matchEnd && !wasRecentlyFired(keyEnd, nowMs)) {
-        if (mode == "heating_on") {
-          fbApplySchedule("heating_off", target, epoch);
-        }
-        markFired(keyEnd, nowMs);
       }
     }
+  }
+
+  if (!fetchOk) return;
+
+  bool applyFailed = false;
+  if (pendingEnd.has && !anyActiveNow) {
+    if (fbApplySchedule(pendingEnd.mode, pendingEnd.target, epoch)) {
+      markFired(pendingEnd.key, nowMs);
+      Serial.printf("[SCHED] End applied: %s\n", pendingEnd.key.c_str());
+    } else {
+      applyFailed = true;
+      Serial.printf("[SCHED] End apply failed, will retry: %s\n", pendingEnd.key.c_str());
+    }
+  }
+
+  if (pendingStart.has) {
+    if (fbApplySchedule(pendingStart.mode, pendingStart.target, epoch)) {
+      markFired(pendingStart.key, nowMs);
+      Serial.printf("[SCHED] Start applied: %s -> %s (%.1fC)\n",
+                    pendingStart.key.c_str(), pendingStart.mode.c_str(), pendingStart.target);
+    } else {
+      applyFailed = true;
+      Serial.printf("[SCHED] Start apply failed, will retry: %s\n", pendingStart.key.c_str());
+    }
+  }
+
+  if (applyFailed) {
+    lastSchedulePoll = nowMs - SCHEDULE_POLL_MS + SCHEDULE_RETRY_MS;
   }
 }
 

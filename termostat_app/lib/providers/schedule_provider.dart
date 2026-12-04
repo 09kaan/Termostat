@@ -10,10 +10,23 @@ class ScheduleProvider with ChangeNotifier {
   List<Schedule> _schedules = [];
   bool _isLoading = false;
   String? _error;
+  StreamSubscription<DatabaseEvent>? _schedulesSub;
 
   List<Schedule> get schedules => _schedules;
   bool get isLoading => _isLoading;
   String? get error => _error;
+
+  void _applySnapshotValue(dynamic value) {
+    if (value is Map) {
+      _schedules = value.entries.where((entry) => entry.value is Map).map((entry) {
+        final scheduleData = Map<String, dynamic>.from(entry.value as Map);
+        scheduleData['id'] = entry.key;
+        return Schedule.fromJson(scheduleData);
+      }).toList();
+    } else {
+      _schedules = [];
+    }
+  }
 
   Future<void> loadSchedules() async {
     _isLoading = true;
@@ -21,17 +34,12 @@ class ScheduleProvider with ChangeNotifier {
     notifyListeners();
     try {
       final snapshot = await _database.child('schedules').get();
-      if (snapshot.exists && snapshot.value is Map) {
-        final raw = snapshot.value as Map;
-        _schedules =
-            raw.entries.where((entry) => entry.value is Map).map((entry) {
-          final scheduleData = Map<String, dynamic>.from(entry.value as Map);
-          scheduleData['id'] = entry.key;
-          return Schedule.fromJson(scheduleData);
-        }).toList();
-      } else {
-        _schedules = [];
-      }
+      _applySnapshotValue(snapshot.exists ? snapshot.value : null);
+      _schedulesSub ??= _database.child('schedules').onValue.listen((event) {
+        _applySnapshotValue(event.snapshot.exists ? event.snapshot.value : null);
+        _error = null;
+        notifyListeners();
+      }, onError: (Object _) {});
     } catch (e) {
       _error = 'Programlar yüklenemedi: $e';
     } finally {
@@ -227,75 +235,93 @@ class ScheduleProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  static bool _matchesDay(ScheduleEntry entry, DateTime day) {
+    final formatted =
+        '${day.year}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
+    if (entry.excludedDates.contains(formatted)) return false;
+    if (entry.repeat == 'daily') return true;
+    if (entry.repeat == 'weekly') return entry.dayOfWeek == day.weekday;
+    if (entry.repeat == 'once' && entry.specificDate != null) {
+      final specific = DateTime.tryParse(entry.specificDate!);
+      return specific != null &&
+          specific.year == day.year &&
+          specific.month == day.month &&
+          specific.day == day.day;
+    }
+    return false;
+  }
+
+  static bool isEntryActiveAt(
+    ScheduleEntry entry,
+    DateTime now, {
+    double? outdoorTempCelsius,
+    bool globalOptimumStart = false,
+  }) {
+    final nowMin = now.hour * 60 + now.minute;
+    var startMin = entry.startTime.hour * 60 + entry.startTime.minute;
+    final endMin = entry.endTime.hour * 60 + entry.endTime.minute;
+
+    final isColdWeather =
+        outdoorTempCelsius != null && outdoorTempCelsius <= 5.0;
+    final useOptimum = (entry.optimumStart || globalOptimumStart) &&
+        (entry.mode == 'heating_on' || entry.mode == 'heat');
+
+    var shiftedAcrossMidnight = false;
+    if (useOptimum && isColdWeather) {
+      startMin -= 25;
+      if (startMin < 0) {
+        startMin += 1440;
+        shiftedAcrossMidnight = true;
+      }
+    }
+
+    if (endMin == startMin) return false;
+
+    final today = DateTime(now.year, now.month, now.day);
+    final yesterday = today.subtract(const Duration(days: 1));
+    final tomorrow = today.add(const Duration(days: 1));
+
+    final matchToday = _matchesDay(entry, today);
+    final matchYesterday = _matchesDay(entry, yesterday);
+    final matchTomorrow = _matchesDay(entry, tomorrow);
+
+    final overnight = shiftedAcrossMidnight || endMin < startMin;
+    if (!overnight) {
+      return matchToday && nowMin >= startMin && nowMin < endMin;
+    }
+
+    final eveningMatches = shiftedAcrossMidnight ? matchTomorrow : matchToday;
+    final morningMatches = shiftedAcrossMidnight ? matchToday : matchYesterday;
+    return (eveningMatches && nowMin >= startMin) ||
+        (morningMatches && nowMin < endMin);
+  }
+
   /// Aktif zamanlamayı bulur. Dış hava sıcaklığı <= 5°C ise ve kayıtta (veya genel ayarda)
   /// Optimum Start açıksa başlangıç saatini 25 dakika öne çeker.
   ScheduleEntry? findActiveScheduleEntry({
     double? outdoorTempCelsius,
     bool globalOptimumStart = false,
+    DateTime? now,
   }) {
-    final now = DateTime.now();
-    final currentWeekday = now.weekday;
-    final currentTime = TimeOfDay.now();
-    final formattedToday =
-        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-
+    final current = now ?? DateTime.now();
     ScheduleEntry? activeEntry;
 
     for (final schedule in _schedules) {
       if (!schedule.isEnabled) continue;
-
       for (final entry in schedule.entries) {
         if (!entry.isEnabled) continue;
-        if (entry.excludedDates.contains(formattedToday)) continue;
-
-        bool dayMatches = false;
-        if (entry.repeat == 'daily') {
-          dayMatches = true;
-        } else if (entry.repeat == 'weekly' &&
-            entry.dayOfWeek == currentWeekday) {
-          dayMatches = true;
-        } else if (entry.repeat == 'once') {
-          if (entry.specificDate != null) {
-            final specificDateTime = DateTime.tryParse(entry.specificDate!);
-            if (specificDateTime != null &&
-                specificDateTime.year == now.year &&
-                specificDateTime.month == now.month &&
-                specificDateTime.day == now.day) {
-              dayMatches = true;
-            }
-          }
-        }
-
-        if (dayMatches) {
-          var entryStartTime = _timeOfDayToDateTime(entry.startTime);
-          final entryEndTime = _timeOfDayToDateTime(entry.endTime);
-          final currentTimeDateTime = _timeOfDayToDateTime(currentTime);
-
-          final isColdWeather =
-              outdoorTempCelsius != null && outdoorTempCelsius <= 5.0;
-          final useOptimum =
-              (entry.optimumStart || globalOptimumStart) &&
-              (entry.mode == 'heating_on' || entry.mode == 'heat');
-
-          if (useOptimum && isColdWeather) {
-            entryStartTime =
-                entryStartTime.subtract(const Duration(minutes: 25));
-          }
-
-          if (!currentTimeDateTime.isBefore(entryStartTime) &&
-              currentTimeDateTime.isBefore(entryEndTime)) {
-            activeEntry = entry;
-          }
+        if (isEntryActiveAt(
+          entry,
+          current,
+          outdoorTempCelsius: outdoorTempCelsius,
+          globalOptimumStart: globalOptimumStart,
+        )) {
+          activeEntry = entry;
         }
       }
     }
 
     return activeEntry;
-  }
-
-  DateTime _timeOfDayToDateTime(TimeOfDay time) {
-    final now = DateTime.now();
-    return DateTime(now.year, now.month, now.day, time.hour, time.minute);
   }
 
   void startScheduleChecker(ThermostatProvider thermostatProvider) {
@@ -305,6 +331,13 @@ class ScheduleProvider with ChangeNotifier {
 
   void stopScheduleChecker() {
     _timer?.cancel();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _schedulesSub?.cancel();
+    super.dispose();
   }
 
   Timer? _timer;

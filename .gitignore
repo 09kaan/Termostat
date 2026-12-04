@@ -1,0 +1,5 @@
+# ESP credentials & secrets (never commit real secrets)
+**/*Secrets.h
+esp32_thermostat/ThermostatSecrets.h
+esp32_thermostat/WizSecrets.h
+ESP8266_V10_OTA_FirebaseAuth_ACTIVE_LOW/**/Esp8266Secrets.h

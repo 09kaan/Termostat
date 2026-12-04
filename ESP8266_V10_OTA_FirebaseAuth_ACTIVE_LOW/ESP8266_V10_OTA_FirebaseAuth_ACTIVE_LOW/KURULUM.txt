@@ -1,0 +1,24 @@
+ESP8266 V10 + OTA + FIREBASE AUTH — ACTIVE LOW
+
+Bu paket yeni uygulamanın beklediği /devices/device1/feedback/relay raporunu gönderir.
+Polarite mevcut çalışan eski .ino ile aynıdır: HIGH=kapalı, LOW=açık.
+
+YÜKLEMEDEN ÖNCE
+1. esp8266_v10.ino içindeki FIREBASE_USER_EMAIL ve FIREBASE_USER_PASSWORD
+   alanlarına Firebase Authentication cihaz hesabını yaz.
+2. OTA_PASSWORD değerini değiştir.
+3. Klasörde esp8266_v10.ino dışında başka .ino bırakma. İki .h dosyası kalmalı.
+4. ESP32 tarafının da V10 controller/relayRequest raporunu gönderiyor olması gerekir.
+5. İlk denemeyi kombiden ayrılmış röleyle yap.
+
+BEKLENEN SERİ ÇIKTI
+[V10] ESP8266 başlıyor; röle güvenli OFF.
+[WiFi] IP: ...
+[OTA] Hazır: termostat-esp8266.local
+
+[AUTH] sürekli görünürse kullanıcı/parola veya Authentication ayarı yanlıştır.
+[FIREBASE] permission denied görünürse Database Rules cihaz UID'sine gerekli izni vermiyordur.
+
+ESP32 raporu 75 saniye veya sensör ölçümü 90 saniye güncellenmezse röle kapanır.
+OTA başlarken de röle kapanır. 1 MB ESP-01'de OTA alanı yetmeyebilir; en az
+2 MB flash önerilir.

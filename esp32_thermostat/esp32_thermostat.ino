@@ -7,6 +7,7 @@
 #include <math.h>
 #include <Adafruit_SHT31.h>
 #include <Fonts/FreeSans9pt7b.h>
+#include <WebServer.h>
 
 #if defined(ESP8266)
   #include <ESP8266WiFi.h>
@@ -19,15 +20,34 @@
 #endif
 
 // ==== WIFI & FIREBASE ====
-const char* WIFI_SSID  = "YOUR_WIFI_SSID";
-const char* WIFI_PASS  = "YOUR_WIFI_PASSWORD";
+#include "ThermostatSecrets.h"
+#include "NetworkRecoveryLogic.h"
+#include "LoopWatchdog.h"
+#include "ConnectivityRecovery.h"
+#include <esp_system.h>
+#include "WizBridge.h"
 
 #define FIREBASE_HOST   "termometer-4b9d6-default-rtdb.europe-west1.firebasedatabase.app"
-#define FIREBASE_SECRET "YOUR_FIREBASE_DATABASE_SECRET"
+
+// ==== Sıcaklık durumu (hava) enum (Arduino auto-prototype için en üstte tanımlandı) ====
+enum Weather { SUNNY, CLOUDY, RAINY };
+Weather weather = RAINY;
 
 // ==== OPENWEATHERMAP ====
-const char* OWM_API_KEY = "YOUR_OWM_API_KEY";
 const char* OWM_CITY    = "Ankara";
+
+// ==== FIREBASE AUTH ====
+String firebaseIdToken = "";
+String firebaseLocalId = "";
+uint32_t firebaseLastLoginMs = 0;
+const uint32_t FIREBASE_RELOGIN_MS = 50UL * 60UL * 1000UL;
+const uint32_t NETWORK_RETRY_MS = 30000;
+static NetworkRecoveryLogic::RetryGate firebaseLoginRetry, wifiRetry;
+static bool wifiWasConnected = false;
+static uint32_t networkStatsMs = 0;
+
+// ==== LOCAL LAN WEBSERVER (Port 80) ====
+WebServer server(80);
 
 // ==== OLED ====
 #define SCREEN_WIDTH 128
@@ -44,18 +64,22 @@ const int Y_OFFSET = 8;
 
 // ==== NTP (GMT+3) ====
 WiFiUDP ntpUDP;
+WiFiUDP wolUDP;
 NTPClient timeClient(ntpUDP, "pool.ntp.org", 3 * 3600, 60000);
 
+// ==== WAKE-ON-LAN ====
+const uint8_t PC_MAC[6] = { 0x10, 0x7C, 0x61, 0x5E, 0x8E, 0x44 };
+const uint16_t WOL_PORT = 9;
+
 // ==== SHT30 ====
-Adafruit_SHT31 sht30 = Adafruit_SHT31(); // 0x44/0x45
+Adafruit_SHT31 sht30 = Adafruit_SHT31();
 
 // ==== Quiet Hours (gece modu) ====
-const uint8_t QUIET_START = 23;
+const uint8_t QUIET_START = 21;
 const uint8_t QUIET_END   = 9;
 
-// Opsiyonel: mavi LED (kırmızı power LED yazılımla kapanmaz)
-const int  BUILTIN_LED_PIN  = 8;     // yoksa -1
-const bool LED_ACTIVE_HIGH  = false; // ACTIVE-LOW kartlarda false
+const int  BUILTIN_LED_PIN  = 8;
+const bool LED_ACTIVE_HIGH  = false;
 
 // ==== Ekran verileri ====
 String timeStr = "17:00";
@@ -67,14 +91,32 @@ int    outTemp = 18;
 bool   owmIconValid = false;
 bool   isHeating = false;
 
-String deviceMode = "off";   // "on" | "off"
-float  targetTemp = 24.0;    // hedef
+String deviceMode = "off";   // "on" | "off" | "manual"
+float  targetTemp = 24.0;
 
-// Sıcaklık durumu (hava) enum
-enum Weather { SUNNY, CLOUDY, RAINY };
-Weather weather = RAINY;
+// Hava durumu asistanı şalterleri (Firebase / Uygulama senkronlu)
+bool  optStartEnabled  = false;
+bool  frostProtEnabled = true;
+float frostProtTemp    = 12.0f;
+bool  warmAutoOff      = false;
 
-// ==== OLED güç kontrol ====
+// ==== RESET TANILAMA & LOGLAMA ====
+bool bootResetLogged = false;
+uint32_t lastResetLogAttemptMs = 0;
+
+const char* getResetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "PowerOn (İlk Açılış)";
+    case ESP_RST_SW:        return "Software (ConnectivityRecovery / ESP.restart)";
+    case ESP_RST_PANIC:     return "Panic / Exception (RAM Yetmezliği veya Çökme)";
+    case ESP_RST_INT_WDT:   return "Interrupt Watchdog (Kilitlenme)";
+    case ESP_RST_TASK_WDT:  return "Task Watchdog (Loop 120sn Takıldı)";
+    case ESP_RST_WDT:       return "Other Watchdog";
+    case ESP_RST_BROWNOUT:  return "Brownout (Adaptör / Voltaj Düşmesi)";
+    default:                return "Unknown";
+  }
+}
+
 bool g_oledOn = true;
 void oledPower(bool on) {
   if (on && !g_oledOn) { display.ssd1306_command(SSD1306_DISPLAYON); g_oledOn = true; }
@@ -85,141 +127,336 @@ bool isQuietHour(int hh) {
   return (hh >= QUIET_START || hh < QUIET_END);
 }
 
-// ==== HTTP helpers ====
+// ==== HTTP helpers (SSL Kilitli) ====
 bool httpsGET(const String& url, String& payload) {
   payload = "";
-  WiFiClientSecure client; client.setTimeout(12000); client.setInsecure();
+  if (WiFi.status() != WL_CONNECTED) return false;
+  SslLockGuard lock;
+  if (!lock.acquired()) return false;
+  if (ESP.getFreeHeap() < 36000) {
+    Serial.printf("[MEM] Skip HTTPS GET, low heap=%u\n", (unsigned)ESP.getFreeHeap());
+    return false;
+  }
+  WiFiClientSecure client; client.setHandshakeTimeout(5); client.setInsecure();
   HTTPClient https;
+  https.setConnectTimeout(3000);
+  https.setTimeout(5000);
   if (!https.begin(client, url)) return false;
   int code = https.GET();
   if (code == HTTP_CODE_OK) { payload = https.getString(); https.end(); return true; }
   Serial.printf("[HTTPS] GET %d\n", code);
   https.end(); return false;
 }
+
 bool httpsPATCH(const String& url, const String& body) {
-  WiFiClientSecure client; client.setTimeout(12000); client.setInsecure();
+  if (WiFi.status() != WL_CONNECTED) return false;
+  SslLockGuard lock;
+  if (!lock.acquired()) return false;
+  if (ESP.getFreeHeap() < 36000) {
+    Serial.printf("[MEM] Skip HTTPS PATCH, low heap=%u\n", (unsigned)ESP.getFreeHeap());
+    return false;
+  }
+  WiFiClientSecure client; client.setHandshakeTimeout(5); client.setInsecure();
   HTTPClient https;
+  https.setConnectTimeout(3000);
+  https.setTimeout(5000);
   if (!https.begin(client, url)) return false;
   https.addHeader("Content-Type", "application/json");
   int code = https.PATCH(body);
   if (code == HTTP_CODE_OK || code == HTTP_CODE_NO_CONTENT) { https.end(); return true; }
   Serial.printf("[HTTPS] PATCH %d\n", code);
-  String resp = https.getString(); if (resp.length()) Serial.println(resp);
   https.end(); return false;
 }
 
-// ==== Firebase: termometre alanlarını güncelle ====
+bool firebaseLogin() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (!firebaseLoginRetry.take(millis(), NETWORK_RETRY_MS)) return false;
+  SslLockGuard lock;
+  if (!lock.acquired() || ESP.getFreeHeap() < 36000) return false;
+
+  WiFiClientSecure client;
+  client.setHandshakeTimeout(5);
+  client.setInsecure();
+  HTTPClient https;
+  https.setConnectTimeout(3000);
+  https.setTimeout(5000);
+
+  String url = String("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=") + FIREBASE_API_KEY;
+  if (!https.begin(client, url)) return false;
+  https.addHeader("Content-Type", "application/json");
+
+  JsonDocument requestDoc;
+  requestDoc["email"] = FIREBASE_EMAIL;
+  requestDoc["password"] = FIREBASE_PASSWORD;
+  requestDoc["returnSecureToken"] = true;
+  String requestBody;
+  serializeJson(requestDoc, requestBody);
+
+  int code = https.POST(requestBody);
+  String response = https.getString();
+  https.end();
+
+  if (code != HTTP_CODE_OK) {
+    firebaseIdToken = "";
+    return false;
+  }
+
+  JsonDocument responseDoc;
+  if (deserializeJson(responseDoc, response) || responseDoc["idToken"].isNull()) {
+    firebaseIdToken = "";
+    return false;
+  }
+
+  firebaseIdToken = responseDoc["idToken"].as<String>();
+  if (!responseDoc["localId"].isNull()) {
+    firebaseLocalId = responseDoc["localId"].as<String>();
+  }
+  firebaseLastLoginMs = millis();
+  Serial.println("[AUTH] Firebase login OK");
+  return true;
+}
+
+bool firebaseEnsureAuth() {
+  bool missing = firebaseIdToken.length() == 0;
+  bool due = !missing && (uint32_t)(millis() - firebaseLastLoginMs) >= FIREBASE_RELOGIN_MS;
+  if (missing || due) return firebaseLogin();
+  return true;
+}
+
+// Açılışta reset sebebini ve RAM durumunu Firebase'e kaydeder
+void logBootResetToFirebase() {
+  if (bootResetLogged || WiFi.status() != WL_CONNECTED || !firebaseEnsureAuth()) return;
+  if (millis() - lastResetLogAttemptMs < 15000) return;
+  lastResetLogAttemptMs = millis();
+
+  uint32_t epoch = timeClient.getEpochTime();
+  if (epoch < 1704067200) return;
+  if (ESP.getFreeHeap() < 40000) return;
+
+  time_t t = epoch;
+  struct tm *tmx = gmtime(&t);
+  char timeStrBuf[25];
+  sprintf(timeStrBuf, "%04d-%02d-%02d %02d:%02d:%02d",
+          tmx->tm_year + 1900, tmx->tm_mon + 1, tmx->tm_mday,
+          tmx->tm_hour, tmx->tm_min, tmx->tm_sec);
+
+  esp_reset_reason_t reason = esp_reset_reason();
+  JsonDocument doc;
+  doc["time"] = timeStrBuf;
+  doc["epoch"] = epoch;
+  doc["reasonCode"] = (int)reason;
+  doc["reason"] = getResetReasonName(reason);
+  doc["recoveryUsed"] = ConnectivityRecovery::policy.used;
+  doc["freeHeapAtBoot"] = ESP.getFreeHeap();
+  doc["minFreeHeap"] = ESP.getMinFreeHeap();
+
+  String body;
+  serializeJson(doc, body);
+
+  String statusUrl = String("https://") + FIREBASE_HOST + "/devices/device1/lastReset.json?auth=" + firebaseIdToken;
+  httpsPATCH(statusUrl, body);
+
+  SslLockGuard lock;
+  if (!lock.acquired()) return;
+  WiFiClientSecure client; client.setInsecure(); client.setHandshakeTimeout(5);
+  HTTPClient https;
+  String logUrl = String("https://") + FIREBASE_HOST + "/devices/device1/resetLogs.json?auth=" + firebaseIdToken;
+  if (https.begin(client, logUrl)) {
+    https.addHeader("Content-Type", "application/json");
+    int code = https.POST(body);
+    if (code == HTTP_CODE_OK) {
+      bootResetLogged = true;
+      Serial.println("[BOOT] Reset log saved to Firebase");
+    }
+    https.end();
+  }
+}
+
+bool sendWakeOnLan() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  uint8_t packet[102];
+  memset(packet, 0xFF, 6);
+  for (uint8_t i = 0; i < 16; i++) {
+    memcpy(packet + 6 + (i * 6), PC_MAC, 6);
+  }
+
+  IPAddress localIp = WiFi.localIP();
+  IPAddress subnet = WiFi.subnetMask();
+  IPAddress broadcastIp;
+  for (uint8_t i = 0; i < 4; i++) {
+    broadcastIp[i] = localIp[i] | (uint8_t)(~subnet[i]);
+  }
+
+  bool sent = true;
+  for (uint8_t attempt = 0; attempt < 3; attempt++) {
+    if (!wolUDP.beginPacket(broadcastIp, WOL_PORT)) { sent = false; continue; }
+    wolUDP.write(packet, sizeof(packet));
+    if (!wolUDP.endPacket()) sent = false;
+    delay(120);
+  }
+  return sent;
+}
+
+bool fbCompleteWakeCommand(bool sent, uint32_t epoch) {
+  if (!firebaseEnsureAuth()) return false;
+  String url = String("https://") + FIREBASE_HOST + "/devices/device1/commands/wakePc.json?auth=" + firebaseIdToken;
+  String body = String("{\"requested\":false,") + "\"status\":\"" + (sent ? "sent" : "failed") + "\",\"handledAt\":" + String(epoch) + "}";
+  return httpsPATCH(url, body);
+}
+
+const uint32_t WAKE_POLL_MS = 30000;
+uint32_t lastWakePoll = 0;
+
+void pollWakeCommand() {
+  uint32_t now = millis();
+  if (now - lastWakePoll < WAKE_POLL_MS) return;
+  lastWakePoll = now;
+  if (WiFi.status() != WL_CONNECTED || !firebaseEnsureAuth()) return;
+
+  String url = String("https://") + FIREBASE_HOST + "/devices/device1/commands/wakePc.json?auth=" + firebaseIdToken;
+  String payload;
+  if (!httpsGET(url, payload)) return;
+
+  JsonDocument doc;
+  if (deserializeJson(doc, payload)) return;
+  bool requested = doc["requested"] | false;
+  if (!requested) return;
+
+  bool sent = sendWakeOnLan();
+  fbCompleteWakeCommand(sent, timeClient.getEpochTime());
+}
+
+#include "HeatingController.h"
+
+// ==== Yerel Ağ (LAN) Web Server Endpoints ====
+void setupLocalWebServer() {
+  server.on("/status", HTTP_GET, []() {
+    JsonDocument doc;
+    doc["currentTemperature"] = inTempF;
+    doc["currentHumidity"] = inHum;
+    doc["targetTemperature"] = targetTemp;
+    doc["mode"] = deviceMode;
+    doc["isHeating"] = isHeating;
+    doc["outdoorTemperature"] = outTemp;
+    doc["uptimeSec"] = millis() / 1000;
+    doc["freeHeap"] = ESP.getFreeHeap();
+    doc["minFreeHeap"] = ESP.getMinFreeHeap();
+    doc["lastResetReason"] = getResetReasonName(esp_reset_reason());
+    doc["recoveryResetsUsed"] = ConnectivityRecovery::policy.used;
+    String output;
+    serializeJson(doc, output);
+    server.send(200, "application/json", output);
+  });
+
+  server.on("/control", HTTP_POST, []() {
+    if (!server.hasArg("plain")) {
+      server.send(400, "application/json", "{\"error\":\"bad_request\"}");
+      return;
+    }
+    JsonDocument doc;
+    if (deserializeJson(doc, server.arg("plain"))) {
+      server.send(400, "application/json", "{\"error\":\"invalid_json\"}");
+      return;
+    }
+
+    String newMode = doc["mode"] | "";
+    float newTarget = doc["targetTemperature"] | -1.0f;
+
+    if (newMode.length() > 0) {
+      if (newMode == "heating_on") newMode = "on";
+      if (newMode == "heating_off") newMode = "off";
+      if (newMode == "on" || newMode == "off" || newMode == "manual") {
+        heatingApplySchedule(newMode, newTarget > 0 ? newTarget : targetTemp);
+      }
+    } else if (newTarget > 0) {
+      heatingApplySchedule(deviceMode, newTarget);
+    }
+
+    server.send(200, "application/json", "{\"status\":\"ok\"}");
+  });
+
+  server.on("/wake-pc", HTTP_POST, []() {
+    bool sent = sendWakeOnLan();
+    server.send(sent ? 200 : 500, "application/json", sent ? "{\"status\":\"sent\"}" : "{\"status\":\"fail\"}");
+  });
+
+  server.begin();
+}
+
 bool fbUpdateTempHum(float tempC, int hum, uint32_t epoch) {
-  String url = "https://" + String(FIREBASE_HOST) + "/devices/device1.json?auth=" + String(FIREBASE_SECRET);
+  String url = "https://" + String(FIREBASE_HOST) + "/devices/device1.json?auth=" + firebaseIdToken;
   String body = String("{\"currentTemperature\":") + String(tempC,1) +
                 ",\"currentHumidity\":" + String(hum) +
                 ",\"updatedAt\":" + String(epoch) + "}";
   return httpsPATCH(url, body);
 }
 
-// ==== Firebase: log/{tarih}/{saat} formatında sıcaklık/nem kaydet ====
 bool fbLogTempHum(float tempC, int hum, uint32_t epoch) {
-  // Tarih ve saat hesapla (GMT+3)
   time_t t = epoch;
   struct tm *tmx = gmtime(&t);
   char dateBuf[11], timeBuf[9];
   sprintf(dateBuf, "%04d-%02d-%02d", tmx->tm_year+1900, tmx->tm_mon+1, tmx->tm_mday);
   sprintf(timeBuf, "%02d:%02d:%02d", tmx->tm_hour, tmx->tm_min, tmx->tm_sec);
 
-  String url = "https://" + String(FIREBASE_HOST) + "/log/" + String(dateBuf) + "/" + String(timeBuf) + ".json?auth=" + String(FIREBASE_SECRET);
+  String url = "https://" + String(FIREBASE_HOST) + "/log/" + String(dateBuf) + "/" + String(timeBuf) + ".json?auth=" + firebaseIdToken;
   String body = String("{\"temperature\":") + String(tempC,1) +
                 ",\"humidity\":" + String(hum) + "}";
   return httpsPATCH(url, body);
 }
 
-// ==== Firebase: mode/targetTemperature güncelle (Schedule aksiyonu) ====
-bool fbApplySchedule(const String& mode, int target, uint32_t epoch) {
-  String url = "https://" + String(FIREBASE_HOST) + "/devices/device1.json?auth=" + String(FIREBASE_SECRET);
-  String body = String("{\"mode\":\"") + mode + "\"," +
-                "\"targetTemperature\":" + String(target) + "," +
-                "\"source\":\"schedule\"," +
-                "\"updatedAt\":" + String(epoch) + "}";
-  return httpsPATCH(url, body);
+bool fbApplySchedule(const String& mode, float target, uint32_t epoch) {
+  (void)epoch;
+  return heatingApplySchedule(mode, target);
 }
 
-// ==== Firebase: isHeating PATCH ====
-bool fbSetIsHeating(bool v, uint32_t epoch) {
-  String url  = "https://" + String(FIREBASE_HOST) + "/devices/device1.json?auth=" + String(FIREBASE_SECRET);
-  String body = String("{\"isHeating\":") + (v ? "true" : "false") +
-                ",\"updatedAt\":" + String(epoch) + "}";
-  return httpsPATCH(url, body);
-}
-
-// ==== Firebase snapshot: KÖK alanları oku ====
-// DEĞİŞTİRİLDİ: 10sn → 30sn (Firebase kota tasarrufu)
-const uint32_t DEVICE_POLL_MS = 30000;   // 30 sn
+const uint32_t DEVICE_POLL_MS = 3000;
 uint32_t lastDevicePoll = 0;
 
 void pollDeviceSnapshot() {
   uint32_t now = millis();
   if (now - lastDevicePoll < DEVICE_POLL_MS) return;
   lastDevicePoll = now;
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  String url = "https://" + String(FIREBASE_HOST) + "/devices/device1.json?shallow=true&auth=" + String(FIREBASE_SECRET);
-  String payload;
-  if (!httpsGET(url, payload)) { Serial.println("[DEV] GET fail"); return; }
-
-  StaticJsonDocument<4096> doc;
-  DeserializationError err = deserializeJson(doc, payload);
-  if (err) { Serial.print("[DEV] JSON err: "); Serial.println(err.c_str()); return; }
-
-  // MODE — KÖK
-  if (!doc["mode"].isNull()) {
-    String m = String((const char*)doc["mode"]); m.toLowerCase();
-    if (m == "heating_on")  m = "on";
-    if (m == "heating_off") m = "off";
-    if (m == "on" || m == "off") deviceMode = m;
-  }
-
-  // TARGET — KÖK
-  if (!doc["targetTemperature"].isNull()) {
-    targetTemp = doc["targetTemperature"].as<float>();
-  }
-
-  // isHeating — KÖK
-  if (!doc["isHeating"].isNull()) {
-    isHeating = doc["isHeating"].as<bool>();
-  }
+  if (WiFi.status() == WL_CONNECTED) heatingPollControl();
 }
 
-// ==== Termostat kararı (histerezis 0.5°C) ====
-const float HYST = 0.5f;
+// Hava Durumu Asistanı ayarlarını buluttan çek
+void pollWeatherAssistantConfig() {
+  if (WiFi.status() != WL_CONNECTED || !firebaseEnsureAuth()) return;
+  String url = "https://" + String(FIREBASE_HOST) + "/devices/device1/weatherAssistant.json?auth=" + firebaseIdToken;
+  String payload;
+  if (!httpsGET(url, payload)) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, payload)) return;
+  if (!doc.isNull()) {
+    optStartEnabled  = doc["optimumStartEnabled"] | false;
+    frostProtEnabled = doc["frostProtectionEnabled"] | true;
+    frostProtTemp    = doc["frostProtectionTemp"] | 12.0f;
+    warmAutoOff      = doc["warmWeatherAutoOff"] | false;
+  }
+}
 
 void thermostatDecideAndPush(float currentTemp) {
-  if (WiFi.status() != WL_CONNECTED) return;
+  bool modeOn = (deviceMode == "on");
 
-  bool desired = isHeating; // varsayılan: mevcut hali koru
-
-  if (deviceMode == "off") {
-    desired = false;                          // mode OFF → kapalı
-  } else { // mode == "on"
-    if (isHeating && currentTemp >= targetTemp)        desired = false;              // kapat
-    else if (!isHeating && currentTemp <= (targetTemp - HYST)) desired = true;       // aç
+  if (warmAutoOff && outTemp >= 20) {
+    modeOn = false;
   }
 
-  if (desired != isHeating) {
-    isHeating = desired;
-    uint32_t epoch = timeClient.getEpochTime();
-    bool ok = fbSetIsHeating(isHeating, epoch);
-    Serial.printf("[CTRL] isHeating -> %s (%s)\n", isHeating ? "true" : "false", ok ? "PATCH OK" : "PATCH FAIL");
+  if (frostProtEnabled && currentTemp <= frostProtTemp) {
+    modeOn = true;
   }
+
+  isHeating = HeatingFeedbackLogic::decide(modeOn,
+    heatingSensorReady() && heatingControlReady(), targetTemp, currentTemp, isHeating);
 }
 
-// ==== Çizim yardımcıları ====
 void drawDegreeSmallHollow(int x, int y){ display.drawCircle(x, y, 2, SSD1306_WHITE); }
 
-// "ON" etiketi (yalnızca mode=on ve isHeating=true)
 void drawHeatingIcon() {
   if (!(deviceMode == "on" && isHeating)) return;
   display.setFont();
   display.setTextSize(1);
-  display.setCursor(110, 35); // sağ alt tarafa yakın
+  display.setCursor(110, 35);
   display.print("ON");
 }
 
@@ -248,7 +485,7 @@ void drawRain(int x, int y, int w=26, int h=9) {
     display.drawLine(lx, y + h/2 + 2, lx - 1, y + h/2 + 7, SSD1306_WHITE);
   }
 }
-void drawWeatherIcon(Weather w, int cx, int cy) {
+void drawWeatherIcon(enum Weather w, int cx, int cy) {
   switch (w) {
     case SUNNY:  drawSun(cx, cy, 5); break;
     case CLOUDY: drawCloud(cx-13, cy-4, 26, 9); break;
@@ -301,30 +538,26 @@ void drawScreen() {
   display.display();
 }
 
-// ==== OpenWeather ====
-bool fetchOpenWeather(int &tempOut, Weather &wOut) {
+bool fetchOpenWeather(int &tempOut, enum Weather &wOut) {
   if (strlen(OWM_API_KEY) < 8) return false;
   String url = "https://api.openweathermap.org/data/2.5/weather?q=" + String(OWM_CITY) +
                "&appid=" + String(OWM_API_KEY) + "&units=metric&lang=tr";
   String payload; if (!httpsGET(url, payload)) return false;
-  StaticJsonDocument<1536> doc; if (deserializeJson(doc, payload)) return false;
+  JsonDocument doc; if (deserializeJson(doc, payload)) return false;
   if (doc["cod"].isNull() == false && doc["cod"].as<int>() != 200) return false;
   if (doc["main"]["temp"].isNull()) return false;
   int t = (int)roundf(doc["main"]["temp"].as<float>());
   String icon = doc["weather"][0]["icon"] | "";
-  Weather wMap = CLOUDY;
+  enum Weather wMap = CLOUDY;
   if (icon.startsWith("01")) wMap = SUNNY;
   else if (icon.startsWith("09") || icon.startsWith("10") || icon.startsWith("11") || icon.startsWith("13")) wMap = RAINY;
   else wMap = CLOUDY;
   tempOut = t; wOut = wMap; return true;
 }
 
-// ==== SCHEDULES ====
-// DEĞİŞTİRİLDİ: 15sn → 60sn (Firebase kota tasarrufu)
-const uint32_t SCHEDULE_POLL_MS = 60000; // 60 sn
+const uint32_t SCHEDULE_POLL_MS = 60000;
 uint32_t lastSchedulePoll = 0;
 
-// son tetiklenen anahtarları tutarak tekrar tekrar yazmayı önleyelim
 struct FiredKey { String key; uint32_t ts; };
 FiredKey firedBuf[8];
 bool wasRecentlyFired(const String& key, uint32_t now) {
@@ -361,7 +594,7 @@ void pollSchedulesAndApply() {
   if (nowMs - lastSchedulePoll < SCHEDULE_POLL_MS) return;
   lastSchedulePoll = nowMs;
 
-  if (WiFi.status() != WL_CONNECTED) return;
+  if (WiFi.status() != WL_CONNECTED || deviceMode == "manual") return;
 
   uint32_t epoch = timeClient.getEpochTime();
   int Y,M,D,tmw; ymdFromEpoch(epoch, 0, Y,M,D,tmw);
@@ -369,14 +602,12 @@ void pollSchedulesAndApply() {
   int hh = timeClient.getHours();
   int mm = timeClient.getMinutes();
 
-  String url = "https://" + String(FIREBASE_HOST) + "/schedules.json?auth=" + String(FIREBASE_SECRET);
+  String url = "https://" + String(FIREBASE_HOST) + "/schedules.json?auth=" + firebaseIdToken;
   String payload;
-  if (!httpsGET(url, payload)) { Serial.println("[SCH] GET fail"); return; }
+  if (!httpsGET(url, payload)) return;
 
-  StaticJsonDocument<8192> doc;
-  DeserializationError err = deserializeJson(doc, payload);
-  if (err) { Serial.print("[SCH] JSON err: "); Serial.println(err.c_str()); return; }
-  if (!doc.is<JsonObject>()) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, payload) || !doc.is<JsonObject>()) return;
 
   for (JsonPair kv : doc.as<JsonObject>()) {
     String schedId = kv.key().c_str();
@@ -393,7 +624,8 @@ void pollSchedulesAndApply() {
 
       String mode = e["mode"] | "heating_on";
       String repeat = e["repeat"] | "once";
-      int target = e["targetTemperature"] | 20;
+      float target = e["targetTemperature"].as<float>();
+      if (!HeatingFeedbackLogic::validTarget(target)) continue;
 
       int sH = e["startTimeHour"]   | 0;
       int sM = e["startTimeMinute"] | 0;
@@ -402,6 +634,14 @@ void pollSchedulesAndApply() {
 
       int eDOW = e["dayOfWeek"] | 1;
       String specDate = e["specificDate"] | "";
+      bool entryOptimum = e["optimumStart"] | false;
+
+      if ((entryOptimum || optStartEnabled) && mode == "heating_on" && outTemp <= 5) {
+        int totalMin = sH * 60 + sM - 25;
+        if (totalMin < 0) totalMin += 1440;
+        sH = totalMin / 60;
+        sM = totalMin % 60;
+      }
 
       bool matchStart = false;
       bool matchEnd   = false;
@@ -412,11 +652,16 @@ void pollSchedulesAndApply() {
           if (eH >= 0 && eM >= 0 && hh == eH && mm == eM) matchEnd = true;
         }
       } else {
-        if (dow == eDOW) {
+        if (repeat == "daily" || (repeat == "weekly" && dow == eDOW)) {
           if (hh == sH && mm == sM) matchStart = true;
           if (eH >= 0 && eM >= 0 && hh == eH && mm == eM) matchEnd = true;
         }
       }
+
+      char today[11]; snprintf(today,sizeof(today),"%04d-%02d-%02d",Y,M,D);
+      bool excluded=false;
+      for(JsonVariant date:e["excludedDates"].as<JsonArray>()) if(date.as<String>()==today)excluded=true;
+      if(excluded)continue;
 
       String keyBase = schedId + "/" + String(i);
       String keyStart = keyBase + "/start";
@@ -424,22 +669,12 @@ void pollSchedulesAndApply() {
 
       if (matchStart && !wasRecentlyFired(keyStart, nowMs)) {
         bool ok = fbApplySchedule(mode, target, epoch);
-        Serial.printf("[SCH] START %s entry[%u] -> %s, %dC : %s\n",
-                      schedId.c_str(), i, mode.c_str(), target, ok?"OK":"FAIL");
-        markFired(keyStart, nowMs);
-
-        if (repeat == "once") {
-          String urlEn = "https://" + String(FIREBASE_HOST) + "/schedules/" + schedId +
-                         "/entries/" + String(i) + "/isEnabled.json?auth=" + String(FIREBASE_SECRET);
-          httpsPATCH(urlEn, "false");
-        }
+        if(ok) markFired(keyStart, nowMs);
       }
 
       if (matchEnd && !wasRecentlyFired(keyEnd, nowMs)) {
         if (mode == "heating_on") {
-          bool ok2 = fbApplySchedule("heating_off", target, epoch);
-          Serial.printf("[SCH] END %s entry[%u] -> heating_off : %s\n",
-                        schedId.c_str(), i, ok2?"OK":"FAIL");
+          fbApplySchedule("heating_off", target, epoch);
         }
         markFired(keyEnd, nowMs);
       }
@@ -447,37 +682,60 @@ void pollSchedulesAndApply() {
   }
 }
 
-// ==== SETUP / LOOP ====
 uint32_t lastFbPush = 0;
 uint32_t lastOwmPull = 0;
-// DEĞİŞTİRİLDİ: 10sn → 30sn (Firebase kota tasarrufu)
-const uint32_t FB_PERIOD_MS  = 30000;    // 30 sn (eskiden 10sn)
-const uint32_t OWM_PERIOD_MS = 600000;   // 10 dk
+const uint32_t FB_PERIOD_MS  = 30000;
+const uint32_t OWM_PERIOD_MS = 600000;
 
-// ==== LOG: Her 5 dakikada bir sıcaklık/nem logla ====
 uint32_t lastLogPush = 0;
-const uint32_t LOG_PERIOD_MS = 300000;   // 5 dakika
+const uint32_t LOG_PERIOD_MS = 300000;
 
 void wifiConnect() {
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false); // Kablonet modemle uyku kaynaklı kopmaları önler
+  WiFi.setAutoReconnect(true);
+  wifiRetry.take(millis(), NETWORK_RETRY_MS);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  uint32_t start = millis();
-  Serial.print("[WiFi] Connecting");
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) { delay(200); Serial.print("."); }
-  Serial.println();
-  if (WiFi.status() == WL_CONNECTED) { Serial.print("[WiFi] IP: "); Serial.println(WiFi.localIP()); }
-  else Serial.println("[WiFi] Not connected!");
+}
+
+void wifiMaintain() {
+  const uint32_t now = millis();
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected) {
+    if (!wifiWasConnected) {
+      Serial.print("[WiFi] Connected, IP: ");
+      Serial.println(WiFi.localIP());
+      lastDevicePoll = now - DEVICE_POLL_MS;
+      lastOwmPull = now - OWM_PERIOD_MS;
+    }
+    wifiRetry.reset();
+  } else {
+    if (wifiRetry.take(now, NETWORK_RETRY_MS)) {
+      WiFi.reconnect();
+    }
+  }
+  wifiWasConnected = connected;
+  if (uint32_t(now - networkStatsMs) >= 30000) {
+    networkStatsMs = now;
+    Serial.printf("[NET] uptime=%lu s wifi=%d ip=%s heap=%u minHeap=%u\n",
+      (unsigned long)(now / 1000), (int)WiFi.status(),
+      connected ? WiFi.localIP().toString().c_str() : "0.0.0.0",
+      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
+  }
 }
 
 void setup() {
   Serial.begin(115200);
+  initSslMutex();
+  Serial.printf("[BOOT] resetReason=%d (%s)\n",
+                (int)esp_reset_reason(), getResetReasonName(esp_reset_reason()));
+  LoopWatchdog::reportBoot();
 
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(100000);
 
   if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
-    Serial.println("OLED bulunamadı! (0x3C/0x3D ve SDA/SCL kontrol)");
-    while (true) delay(100);
+    Serial.println("[OLED] Ekran bulunamadi, ekransiz devam ediliyor!");
   }
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
@@ -488,31 +746,41 @@ void setup() {
   }
 
   wifiConnect();
+  wolUDP.begin(WOL_PORT);
+  if (WiFi.status() == WL_CONNECTED) {
+    firebaseLogin();
+    pollWeatherAssistantConfig();
+  }
   timeClient.begin();
+  heatingBegin();
+  WizBridge::begin();
+  setupLocalWebServer();
+
+  lastFbPush = millis() - FB_PERIOD_MS;
+  lastDevicePoll = millis() - DEVICE_POLL_MS;
 
   if (!sht30.begin(0x44)) {
-    Serial.println("[SHT30] 0x44 yok, 0x45 deneniyor...");
-    if (!sht30.begin(0x45)) Serial.println("[SHT30] 0x44/0x45 yok.");
-    else Serial.println("[SHT30] OK @0x45");
-  } else {
-    Serial.println("[SHT30] OK @0x44");
+    sht30.begin(0x45);
   }
 
   if (WiFi.status() == WL_CONNECTED) {
-    int tExt; Weather wExt;
+    int tExt; enum Weather wExt;
     if (fetchOpenWeather(tExt, wExt)) { outTemp = tExt; weather = wExt; owmIconValid = true; }
-    else owmIconValid = false;
-  } else owmIconValid = false;
+  }
+
+  LoopWatchdog::begin();
+  ConnectivityRecovery::begin();
 }
 
 void loop() {
-  // WiFi kopmuşsa otomatik yeniden bağlan
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("[WiFi] Bağlantı koptu, yeniden bağlanılıyor...");
-    wifiConnect();
-  }
+  wifiMaintain();
+  server.handleClient();
 
-  timeClient.update();
+  firebaseEnsureAuth();
+  if (WiFi.status() == WL_CONNECTED) {
+    timeClient.update();
+    logBootResetToFirebase();
+  }
 
   int hourNow = timeClient.getHours();
   bool quiet = isQuietHour(hourNow);
@@ -521,56 +789,64 @@ void loop() {
   char buf[6]; sprintf(buf, "%02d:%02d", timeClient.getHours(), timeClient.getMinutes());
   timeStr = String(buf);
 
+  pollDeviceSnapshot();
   uint32_t now = millis();
 
-  // SHT30 ölç + Firebase güncelle (30 saniyede bir)
   if (now - lastFbPush >= FB_PERIOD_MS) {
     float tC = sht30.readTemperature();
     float hP = sht30.readHumidity();
-    if (!isnan(tC) && !isnan(hP)) {
+    if (HeatingFeedbackLogic::validSensor(tC,hP)) {
+      heatingMeasured(tC,hP);
       inTempF = roundf(tC * 10.0f) / 10.0f;
       inTempI = (int)inTempF;
       inTempD = (int)roundf((inTempF - (float)inTempI) * 10.0f);
       inHum   = (int)roundf(hP);
 
-      // Termostat kararı ve isHeating PATCH (mode/target'a göre)
       thermostatDecideAndPush(inTempF);
 
       if (WiFi.status() == WL_CONNECTED) {
         uint32_t epoch = timeClient.getEpochTime();
-        bool ok = fbUpdateTempHum(inTempF, inHum, epoch);
-        Serial.println(ok ? "[FB] PATCH T/H OK" : "[FB] PATCH T/H FAIL");
+        fbUpdateTempHum(inTempF, inHum, epoch);
       }
-    } else {
-      Serial.println("[SHT30] NaN");
     }
     lastFbPush = now;
   }
 
-  // Sıcaklık/nem log kaydı (5 dakikada bir)
+  // 5 dakikalık sensör logu: Başarısız olursa 5 dk beklemek yerine 15 sn sonra tekrar dener
   if (now - lastLogPush >= LOG_PERIOD_MS) {
-    if (WiFi.status() == WL_CONNECTED && !isnan(inTempF)) {
+    if (WiFi.status() == WL_CONNECTED && heatingSensorReady()) {
       uint32_t epoch = timeClient.getEpochTime();
-      bool ok = fbLogTempHum(inTempF, inHum, epoch);
-      Serial.println(ok ? "[LOG] OK" : "[LOG] FAIL");
+      if (fbLogTempHum(inTempF, inHum, epoch)) {
+        lastLogPush = now;
+        Serial.println("[LOG] OK");
+      } else {
+        lastLogPush = now - LOG_PERIOD_MS + 15000;
+        Serial.println("[LOG] FAIL - retry in 15s");
+      }
+    } else {
+      lastLogPush = now - LOG_PERIOD_MS + 15000;
     }
-    lastLogPush = now;
   }
 
-  // Schedules → mode/targetTemperature uygula (60 saniyede bir)
+  pollWakeCommand();
   pollSchedulesAndApply();
+  publishHeatingFeedback();
+  WizBridge::tick();
 
-  // Cihaz kök snapshot (mode/target/isHeating) → harici değişiklikleri yakala (30 saniyede bir)
-  pollDeviceSnapshot();
-
-  // OWM periyodik (10 dakikada bir)
+  // 10 dakikalık OWM ve Hava Durumu Asistanı güncellemesi
   if (WiFi.status() == WL_CONNECTED && (now - lastOwmPull >= OWM_PERIOD_MS)) {
-    int tExt; Weather wExt;
-    if (fetchOpenWeather(tExt, wExt)) { outTemp = tExt; weather = wExt; owmIconValid = true; }
-    else owmIconValid = false;
-    lastOwmPull = now;
+    if (ESP.getFreeHeap() > 42000) {
+      int tExt; enum Weather wExt;
+      if (fetchOpenWeather(tExt, wExt)) { outTemp = tExt; weather = wExt; owmIconValid = true; }
+      pollWeatherAssistantConfig();
+      lastOwmPull = now;
+    } else {
+      lastOwmPull = now - OWM_PERIOD_MS + 5000;
+    }
   }
 
   if (!quiet) drawScreen();
   delay(300);
+  ConnectivityRecovery::tick();
+  LoopWatchdog::completedCycle();
 }

@@ -7,7 +7,7 @@ import FirebaseCore
 import FirebaseAuth
 
 @main
-@objc class AppDelegate: FlutterAppDelegate, CLLocationManagerDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate, CLLocationManagerDelegate {
     private let locationManager = CLLocationManager()
     private let legacyRegion = "home_geofence"
     private let prefix = "home_v10_"
@@ -23,56 +23,60 @@ import FirebaseAuth
 
     override func application(_ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        GeneratedPluginRegistrant.register(with: self)
         locationManager.delegate = self
         locationManager.allowsBackgroundLocationUpdates = true
         // Pil tasarrufu: Sürekli GPS yerine hücresel/Wi-Fi bölge izleme doğruluğu kullan
         locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         locationManager.distanceFilter = 50
         locationManager.pausesLocationUpdatesAutomatically = true
-        if let controller = window?.rootViewController as? FlutterViewController {
-            let channel = FlutterMethodChannel(name: "geofence_channel", binaryMessenger: controller.binaryMessenger)
-            methodChannel = channel
-            channel.setMethodCallHandler { [weak self] call, result in
-                guard let self = self else { return }
-                switch call.method {
-                case "configureExitActions":
-                    self.configureActions(call.arguments as? [String: Any] ?? [:]); result(true)
-                case "setLanHomeLock":
-                    let args = call.arguments as? [String: Any]
-                    self.lanHomeLock = args?["onHomeLan"] as? Bool ?? false
-                    if self.lanHomeLock {
-                        UserDefaults.standard.set(true, forKey: self.prefix + "heatEntry_inside")
-                        UserDefaults.standard.set(true, forKey: "isInsideGeofence")
-                    }
-                    result(true)
-                case "startMonitoring":
-                    guard let args = call.arguments as? [String: Any],
-                          let lat = args["latitude"] as? Double, let lng = args["longitude"] as? Double,
-                          let radius = args["radius"] as? Double, radius.isFinite, radius > 0,
-                          CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: lat, longitude: lng)) else {
-                        result(FlutterError(code: "INVALID_ARGS", message: "Geçersiz ev konumu", details: nil)); return
-                    }
-                    result(self.startMonitoring(latitude: lat, longitude: lng, fallback: radius))
-                case "stopMonitoring": self.stopMonitoring(); result(true)
-                case "getMonitoringDiagnostics": result(self.monitoringDiagnostics())
-                case "getDistance":
-                    if let args = call.arguments as? [String: Any], let lat = args["latitude"] as? Double,
-                       let lng = args["longitude"] as? Double, let location = self.locationManager.location,
-                       location.horizontalAccuracy >= 0,
-                       Date().timeIntervalSince(location.timestamp) >= -5,
-                       Date().timeIntervalSince(location.timestamp) <= 300 {
-                        result(location.distance(from: CLLocation(latitude: lat, longitude: lng)))
-                    } else { result(nil) }
-                case "isMonitoring": result(self.locationManager.monitoredRegions.contains { $0.identifier.hasPrefix(self.prefix) })
-                case "getLastAutomationResult": result(UserDefaults.standard.string(forKey: self.resultKey))
-                default: result(FlutterMethodNotImplemented)
-                }
-            }
-        }
         restoreGeofenceIfNeeded()
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+    }
+
+    func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+        GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+        let channel = FlutterMethodChannel(
+            name: "geofence_channel",
+            binaryMessenger: engineBridge.applicationRegistrar.messenger()
+        )
+        methodChannel = channel
+        channel.setMethodCallHandler { [weak self] call, result in
+            guard let self = self else { return }
+            switch call.method {
+            case "configureExitActions":
+                self.configureActions(call.arguments as? [String: Any] ?? [:]); result(true)
+            case "setLanHomeLock":
+                let args = call.arguments as? [String: Any]
+                self.lanHomeLock = args?["onHomeLan"] as? Bool ?? false
+                if self.lanHomeLock {
+                    UserDefaults.standard.set(true, forKey: self.prefix + "heatEntry_inside")
+                    UserDefaults.standard.set(true, forKey: "isInsideGeofence")
+                }
+                result(true)
+            case "startMonitoring":
+                guard let args = call.arguments as? [String: Any],
+                      let lat = args["latitude"] as? Double, let lng = args["longitude"] as? Double,
+                      let radius = args["radius"] as? Double, radius.isFinite, radius > 0,
+                      CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: lat, longitude: lng)) else {
+                    result(FlutterError(code: "INVALID_ARGS", message: "Geçersiz ev konumu", details: nil)); return
+                }
+                result(self.startMonitoring(latitude: lat, longitude: lng, fallback: radius))
+            case "stopMonitoring": self.stopMonitoring(); result(true)
+            case "getMonitoringDiagnostics": result(self.monitoringDiagnostics())
+            case "getDistance":
+                if let args = call.arguments as? [String: Any], let lat = args["latitude"] as? Double,
+                   let lng = args["longitude"] as? Double, let location = self.locationManager.location,
+                   location.horizontalAccuracy >= 0,
+                   Date().timeIntervalSince(location.timestamp) >= -5,
+                   Date().timeIntervalSince(location.timestamp) <= 300 {
+                    result(location.distance(from: CLLocation(latitude: lat, longitude: lng)))
+                } else { result(nil) }
+            case "isMonitoring": result(self.locationManager.monitoredRegions.contains { $0.identifier.hasPrefix(self.prefix) })
+            case "getLastAutomationResult": result(UserDefaults.standard.string(forKey: self.resultKey))
+            default: result(FlutterMethodNotImplemented)
+            }
+        }
     }
 
     override func application(_ application: UIApplication,
